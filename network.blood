@@ -1,0 +1,152 @@
+namespace nearby
+
+priv const DISCOVERY_PORT: u16 = 42711
+priv const MAX_MESSAGE_BYTES: u64 = 4096
+priv const OFFLINE_TICKS: u64 = 80
+
+// Announcements have no target. Direct packets carry a message or an
+// empty body acknowledging the sender's serial number.
+@derive(std.Json)
+priv struct Packet {
+    nearby: u64 = 1
+    sender: u64
+    name: str
+    target: u64 = 0
+    serial: u64 = 0
+    body: str = ""
+}
+
+priv fn multicast() -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_octets([239, 255, 42, 72]) }
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let now = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "" }
+    std.time.format_civil(now, "%H:%M")
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.len() > 48 || name.trim().is_empty() { return false }
+    for c in name.chars() { if c < 32 || c == 127 { return false } }
+    true
+}
+
+priv fn transmit(fd: std.os.Fd, address: std.sys.SocketAddr, packet: Packet) -> bool needs { std.sys.Net } {
+    (std.sys.Net.send_to(fd, address, std.json.encode(packet)) ?? 0) > 0
+}
+
+priv fn accept(mut s: State, packet: Packet, source: std.sys.SocketAddr, group: bool, direct: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    if packet.nearby != 1 || packet.sender == 0 || packet.sender == s.id || !valid_name(packet.name) { return }
+    if group {
+        if packet.target != 0 || packet.serial != 0 || !packet.body.is_empty() { return }
+    } else if packet.target != s.id || packet.serial == 0 || packet.body.len() > MAX_MESSAGE_BYTES { return }
+
+    let i = 0u64
+    while i < s.peers.len() && s.peers[i].id != packet.sender { i += 1 }
+    if i == s.peers.len() {
+        if i >= 128 || (!group && packet.body.is_empty()) { return }
+        s.peers.push(Peer { id: packet.sender, name: packet.name.clone(), address: source, seen: s.tick })
+        if s.selected == 0 { s.selected = packet.sender }
+    }
+    if s.peers[i].address != source {
+        if !group || source.ip() != .V4(std.sys.Ipv4Addr.LOCALHOST) { return }
+        s.peers[i].address = source
+    }
+    s.peers[i].seen = s.tick
+    if group { return }
+    if packet.body.is_empty() {
+        for j in 0..s.peers[i].messages.len() {
+            if s.peers[i].messages[j].mine && s.peers[i].messages[j].serial == packet.serial {
+                s.peers[i].messages[j].delivered = true
+                return
+            }
+        }
+        return
+    }
+    let _ = transmit(direct, source, Packet { sender: s.id, name: s.name.clone(), target: packet.sender, serial: packet.serial })
+    for line in s.peers[i].messages {
+        if !line.mine && line.serial == packet.serial { return }
+    }
+    s.peers[i].messages.push(Line { serial: packet.serial, mine: false, text: packet.body.clone(), time: stamp() })
+    if s.selected != packet.sender { s.peers[i].unread += 1 } else { s.follow = true }
+}
+
+priv fn poll(mut s: State, group: std.os.Fd, direct: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    if s.tick % 20 == 0 {
+        let hello = Packet { sender: s.id, name: s.name.clone() }
+        let ok = transmit(direct, .V4 { ip: multicast(), port: DISCOVERY_PORT }, hello)
+        for port in FIRST_PORT..END_PORT {
+            let _ = transmit(direct, .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port.to_u16() }, hello)
+        }
+        s.warning = if ok { "" } else { "LAN discovery unavailable" }
+    }
+    s.tick += 1
+    drain(mut s, group, direct, true)
+    drain(mut s, direct, direct, false)
+    for peer in s.peers {
+        for line in peer.messages {
+            let age = s.tick - line.sent
+            if line.mine && !line.delivered && age <= 30 && age % 10 == 0 {
+                let _ = transmit(direct, peer.address, Packet { sender: s.id, name: s.name.clone(), target: peer.id, serial: line.serial, body: line.text.clone() })
+            }
+        }
+    }
+}
+
+priv fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, group: std.os.Fd, direct: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    match move msg {
+        .Tick => poll(mut s, group, direct)
+        .Select(id) => {
+            s.selected = id
+            s.follow = true
+            for i in 0..s.peers.len() {
+                if s.peers[i].id == id { s.peers[i].unread = 0 }
+            }
+        }
+        .Edit(text) => {
+            for i in 0..s.peers.len() {
+                if s.peers[i].id == s.selected { s.peers[i].draft = text.clone() }
+            }
+        }
+        .Send => {
+            for i in 0..s.peers.len() {
+                if s.peers[i].id != s.selected || s.tick - s.peers[i].seen > OFFLINE_TICKS { continue }
+                let text = s.peers[i].draft.trim()
+                if text.is_empty() || text.len() > MAX_MESSAGE_BYTES { return }
+                s.serial += 1
+                s.follow = true
+                let _ = transmit(direct, s.peers[i].address, Packet { sender: s.id, name: s.name.clone(), target: s.selected, serial: s.serial, body: text.clone() })
+                s.peers[i].messages.push(Line { serial: s.serial, mine: true, text, time: stamp(), sent: s.tick })
+                s.peers[i].draft = ""
+                cmds.focus(ui.key("root").child("main").child("composer").child("input").child("draft-${s.selected}"))
+            }
+        }
+    }
+}
+
+priv fn drain(mut s: State, fd: std.os.Fd, direct: std.os.Fd, group: bool) needs { std.sys.Net, std.sys.Clock } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..32 {
+        buf.clear()
+        let info = std.sys.Net.recv_from(fd, mut buf, 25000) catch { std.sys.IoError { .. } => break }
+        let raw = buf.to_str() ?? ""
+        let decoded: Result<Packet, std.json.Bad> = try std.json.decode<Packet>(raw)
+        if decoded is .Ok(p) {
+            let local = info.addr.ip() == .V4(std.sys.Ipv4Addr.LOCALHOST) && p.target == 0
+            accept(mut s, p, info.addr, group || local, direct)
+        }
+    }
+}
+
+// A small shared port range lets copies on the same machine discover each
+// other via loopback even when the LAN blocks multicast.
+priv const FIRST_PORT: u64 = 42712
+priv const END_PORT: u64 = 42728
+
+priv fn bind_direct() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    for port in FIRST_PORT..END_PORT {
+        let fd = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: port.to_u16() }) catch {
+            std.sys.IoError { .. } => continue
+        }
+        return move fd
+    }
+    std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 })?
+}

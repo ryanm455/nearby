@@ -1,0 +1,89 @@
+namespace nearby
+
+priv enum Msg { Tick, Select(u64), Edit(str), Send }
+
+priv struct State {
+    name: str
+    id: u64
+    tick: u64 = 0
+    selected: u64 = 0
+    serial: u64 = 0
+    peers: Vec<Peer> = []
+    warning: str = ""
+    follow: bool = false
+}
+
+priv struct Peer {
+    id: u64
+    name: str
+    address: std.sys.SocketAddr
+    seen: u64
+    unread: u64 = 0
+    draft: str = ""
+    messages: Vec<Line> = []
+}
+
+priv struct Line {
+    serial: u64
+    mine: bool
+    text: str
+    time: str
+    sent: u64 = 0
+    delivered: bool = false
+}
+
+priv fn shell(s: State, mut sh: ui.app.Shell<u64, Msg>) {
+    sh.window_with(1, "Nearby  —  ${s.name}", ui.app.WindowSpec { theme: .Light, ..ui.app.WindowSpec.standard(880.0, 610.0) })
+    sh.every("network", std.time.millis(100), .Tick)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc } {
+        let name = std.sys.Env.arg(0) ?? (std.sys.Env.var("USER") ?? "Guest")
+        if !valid_name(name) { std.sys.Stdio.eprintln("Choose a name of 1–48 bytes."); return 1 }
+        run(name) catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Could not start LAN discovery."); 1 }
+            std.os.Errno { .. } => { std.sys.Stdio.eprintln("Could not share the discovery port."); 1 }
+        }
+    }
+}
+
+priv fn run(name: str) -> u8 needs { std.sys.Net, std.sys.Clock, std.os.Libc, ui.WindowHost } fails { std.sys.IoError, std.os.Errno } {
+    let group = std.sys.Net.socket(.V4, .Datagram)?
+    defer { std.sys.Net.close(move group) ?? () }
+    std.os.set_option(group, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, 1)?
+    std.os.set_option(group, std.os.SOL_SOCKET, std.os.SO_REUSEPORT, 1)?
+    std.sys.Net.bind(group, .V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: DISCOVERY_PORT })?
+    std.sys.Net.join_multicast_v4(group, multicast(), std.sys.Ipv4Addr.UNSPECIFIED) ?? ()
+    let direct = bind_direct()?
+    defer { std.sys.Net.close(move direct) ?? () }
+    std.sys.Net.set_nonblocking(group, true)?
+    std.sys.Net.set_nonblocking(direct, true)?
+    let s = State { name: name.clone(), id: std.sys.Clock.now() }
+    let r = ui.app.Runner.open<u64, Msg>()
+    defer r.close()
+    while r.next(mut s, shell, draw, { mut state, move msg, mut cmds =>
+        update(mut state, move msg, mut cmds, group, direct)
+    }) {
+        if s.follow {
+            s.follow = false
+            follow_latest(mut r, s.selected)
+        }
+    }
+    0
+}
+
+// Use the actual laid-out height, including wrapped messages. Only move the
+// scroll position when the conversation changes, never on an idle timer.
+priv fn follow_latest(mut r: ui.app.Runner<u64, Msg>, peer: u64) needs { std.sys.Clock } {
+    let id = ui.key("root").child("main").child("history-$peer")
+    let .Some(ix) = r.find_slot(1) else { return }
+    let slot = r.take_slot(ix)
+    if move slot is .Some(win) {
+        if win.session.scene.scroll_range_of(id) is .Some(range) {
+            let _ = win.session.scene.eph.scroll_by(id, range.most, range.most, std.sys.Clock.now())
+            win.session.scene.invalidate()
+        }
+        r.restore_slot(ix, move win)
+    }
+}

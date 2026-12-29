@@ -1,0 +1,53 @@
+namespace nearby
+
+test "validates display names and preserves UTF-8 in previews" {
+    assert !valid_name("  ")
+    assert !valid_name("two\nlines")
+    assert valid_name("Zoë 🌱")
+    assert short("Hi 🌱!", 5) == "Hi …"
+}
+
+test "two loopback clients exchange drafts, receipts and duplicate packets" {
+    provide { std.sys.Host } {
+        let a = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 })?
+        defer { std.sys.Net.close(move a) ?? () }
+        let b = std.sys.bind_udp(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 })?
+        defer { std.sys.Net.close(move b) ?? () }
+        std.sys.Net.set_nonblocking(a, true)?
+        std.sys.Net.set_nonblocking(b, true)?
+        let alice = State { name: "Alice", id: 1 }
+        let bob = State { name: "Bob", id: 2 }
+        let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: std.sys.Net.local_port(b)? }
+        assert transmit(a, addr, Packet { sender: 1, name: "Alice" })
+        receive_test_packet(mut bob, b)
+        assert bob.selected == 1
+        let cmds = ui.Cmds.new<Msg>()
+        update(mut bob, .Edit("Hello 🌱"), mut cmds, b, b)
+        update(mut bob, .Send, mut cmds, b, b)
+        assert bob.peers[0].draft.is_empty()
+        assert !bob.peers[0].messages[0].delivered
+        receive_test_packet(mut alice, a)
+        assert alice.peers[0].messages[0].text == "Hello 🌱"
+        receive_test_packet(mut bob, b)
+        assert bob.peers[0].messages[0].delivered
+        assert transmit(b, bob.peers[0].address, Packet { sender: 2, target: 1, serial: 1, name: "Bob", body: "Hello 🌱" })
+        receive_test_packet(mut alice, a)
+        assert alice.peers[0].messages.len() == 1
+        receive_test_packet(mut bob, b) // The duplicate also gets a receipt.
+        update(mut alice, .Edit("Thanks!"), mut cmds, a, a)
+        update(mut alice, .Send, mut cmds, a, a)
+        receive_test_packet(mut bob, b)
+        assert bob.peers[0].messages[1].text == "Thanks!"
+    }
+}
+
+priv fn receive_test_packet(mut state: State, fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    for _ in 0..100 {
+        if (std.sys.Net.readable(fd) ?? 0) > 0 {
+            drain(mut state, fd, fd, false)
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    assert false
+}

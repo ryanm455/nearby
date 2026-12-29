@@ -1,0 +1,168 @@
+namespace nearby
+
+priv const INK: u32 = 0x19363B
+priv const SUB: u32 = 0x60777B
+priv const TEAL: u32 = 0x00796F
+priv const MINT: u32 = 0xD5EFE9
+priv const PAPER: u32 = 0xFFFFFF
+priv const RULE: u32 = 0xDEE9E7
+
+priv fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn fill(mut v: ui.View<Msg>, hex: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(hex)), radius })
+}
+
+priv fn text(mut v: ui.View<Msg>, value: str, size: f32, color: u32, face: u8) {
+    let style = v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face) })
+    v.label_styled(value, style)
+}
+
+priv fn symbol(mut v: ui.View<Msg>, name: str, size: f32, color: u32) {
+    v.system_symbol("glyph", name, size + 6.0, size, 5, .Color { color: rgb(color) })
+}
+
+priv fn avatar(mut v: ui.View<Msg>, name: str, large: bool) {
+    let d: f32 = if large { 70.0 } else { 38.0 }
+    let initial_end = 1u64
+    while initial_end < name.len() && !name.is_char_boundary(initial_end) { initial_end += 1 }
+    let bg: u32 = match name.byte(0) % 4 {
+        0 => 0xCDEBE6
+        1 => 0xE2DEFF
+        2 => 0xFFDFCA
+        _ => 0xDAE9FE
+    }
+    v.col("avatar", ui.Box { w: .Fixed { pt: d }, h: .Fixed { pt: d }, align: .Center, justify: .Center, style: fill(mut v, bg, d / 2.0) }) { mut v =>
+        text(mut v, name[0..initial_end], if large { 29.0 } else { 16.0 }, INK, ui.FACE_SEMIBOLD)
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>) {
+    v.row("rule", ui.Box { h: .Fixed { pt: 1.0 }, style: fill(mut v, RULE, 0.0) }) { mut _v => () }
+}
+
+priv fn short(value: str, limit: u64) -> str {
+    if value.len() <= limit { return value.clone() }
+    let prefix = value[0..value.floor_char_boundary(limit)]
+    "$prefix…"
+}
+
+priv fn sidebar(s: State, mut v: ui.View<Msg>) {
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 248.0 }, h: .Fill, style: fill(mut v, 0xF3F7F6, 0.0) }) { mut v =>
+        v.row("brand", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 36.0, bottom: 12.0, left: 20.0, right: 20.0 } }) { mut v =>
+            symbol(mut v, "bubble.left.and.bubble.right.fill", 22.0, TEAL)
+            text(mut v, "Nearby", 22.0, INK, ui.FACE_BOLD)
+        }
+        v.row("heading", ui.Box { pad: ui.Insets.xy(21.0, 10.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            text(mut v, "Conversations", 13.0, SUB, ui.FACE_SEMIBOLD)
+            symbol(mut v, "antenna.radiowaves.left.and.right", 13.0, TEAL)
+        }
+        v.scroll("people", ui.Box { h: .Fill, gap: 5.0, pad: ui.Insets.xy(10.0, 2.0) }) { mut v =>
+            if s.peers.is_empty() {
+                v.row("looking", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+                    text(mut v, "Looking for people…", 14.0, SUB, ui.FACE_REGULAR)
+                }
+            }
+            for p in s.peers {
+                let selected = s.selected == p.id
+                let style = v.style(ui.Style { radius: 13.0, bg: .Some(rgb(if selected { MINT } else { 0xF3F7F6 })), hover_bg: .Some(rgb(0xE2EFEC)), clip_children: true })
+                v.row("peer-${p.id}", ui.Box { pad: ui.Insets.xy(11.0, 12.0), align: .Center, gap: 11.0, style }) { mut v =>
+                    v.on_click(.Select(p.id))
+                    avatar(mut v, p.name, false)
+                    v.col("summary", ui.Box { gap: 3.0 }) { mut v =>
+                        text(mut v, short(p.name, 16), 15.0, INK, ui.FACE_SEMIBOLD)
+                        let n = p.messages.len()
+                        let detail = if s.tick - p.seen > OFFLINE_TICKS { "Offline" } else if n == 0 { "Online" } else { short(p.messages[n - 1].text, 19) }
+                        text(mut v, detail, 13.0, SUB, ui.FACE_REGULAR)
+                    }
+                    if p.unread > 0 { text(mut v, "${p.unread}", 13.0, TEAL, ui.FACE_BOLD) }
+                }
+            }
+        }
+        if !s.warning.is_empty() {
+            v.row("warning", ui.Box { pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+                text(mut v, s.warning, 13.0, 0x995127, ui.FACE_MEDIUM)
+            }
+        }
+        rule(mut v)
+        v.row("profile", ui.Box { gap: 11.0, align: .Center, pad: ui.Insets.all(20.0) }) { mut v =>
+            avatar(mut v, s.name, false)
+            v.col("me", ui.Box { gap: 3.0 }) { mut v =>
+                text(mut v, short(s.name, 17), 15.0, INK, ui.FACE_SEMIBOLD)
+                text(mut v, "You", 13.0, SUB, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+priv fn conversation(s: State, p: Peer, mut v: ui.View<Msg>) {
+    let online = s.tick - p.seen <= OFFLINE_TICKS
+    v.row("header", ui.Box { gap: 12.0, pad: ui.Insets.xy(24.0, 16.0), align: .Center }) { mut v =>
+        avatar(mut v, p.name, false)
+        v.col("contact", ui.Box { gap: 3.0 }) { mut v =>
+            text(mut v, short(p.name, 28), 17.0, INK, ui.FACE_SEMIBOLD)
+            text(mut v, if online { "Online" } else { "Offline" }, 13.0, if online { TEAL } else { SUB }, ui.FACE_MEDIUM)
+        }
+        symbol(mut v, "wifi", 16.0, SUB)
+    }
+    rule(mut v)
+    if p.messages.is_empty() {
+        v.col("start", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { mut v =>
+            avatar(mut v, p.name, true)
+            text(mut v, short(p.name, 26), 22.0, INK, ui.FACE_SEMIBOLD)
+            text(mut v, "Start a conversation on your local network.", 14.0, SUB, ui.FACE_REGULAR)
+        }
+    } else {
+        history(s, p, mut v)
+    }
+    v.col("composer", ui.Box { pad: ui.Insets.xy(22.0, 18.0), gap: 6.0 }) { mut v =>
+        let too_long = p.draft.len() > MAX_MESSAGE_BYTES
+        if too_long { text(mut v, "Shorten your message to 4,096 bytes.", 13.0, 0xAA382B, ui.FACE_MEDIUM) }
+        let frame = v.style(ui.Style { bg: .Some(rgb(0xF7F9F9)), border_w: 1.0, border: .Some(rgb(0xD5E2E0)), radius: 21.0 })
+        v.row("input", ui.Box { pad: ui.Insets.xy(8.0, 7.0), align: .Center, gap: 8.0, style: frame }) { mut v =>
+            let field = v.style(ui.Style { bg: .Some(rgb(0xF7F9F9)), color: .Some(rgb(INK)), font: ui.Font.sized(15.0, ui.FACE_REGULAR), radius: 14.0 })
+            v.field("draft-${p.id}", "Message", p.draft, ui.FieldSpec { style: field }, { move value => Msg.Edit(move value) })
+            let active = online && !too_long && !p.draft.trim().is_empty()
+            v.col("send", ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 }, align: .Center, justify: .Center, style: fill(mut v, if active { TEAL } else { 0xB3CAC6 }, 17.0) }) { mut v =>
+                if active { v.on_click(.Send); v.describe_click_label("Send message") }
+                symbol(mut v, "arrow.up", 17.0, PAPER)
+            }
+        }
+    }
+    v.key(.Enter, ui.Mods {}, .Send)
+}
+
+priv fn history(s: State, p: Peer, mut v: ui.View<Msg>) {
+    v.scroll("history-${p.id}", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 18.0) }) { mut v =>
+        for i in 0..p.messages.len() {
+            let line = p.messages[i]
+            let side: ui.Align = if line.mine { .End } else { .Start }
+            v.col("line-$i", ui.Box { align: side, gap: 4.0 }) { mut v =>
+                let bg = if line.mine { TEAL } else { 0xEDF2F2 }
+                v.col("bubble", ui.Box { w: .Hug, pad: ui.Insets.xy(14.0, 10.0), style: fill(mut v, bg, 17.0) }) { mut v =>
+                    text(mut v, line.text, 15.0, if line.mine { PAPER } else { INK }, ui.FACE_REGULAR)
+                }
+                let status = if !line.mine { "" } else if line.delivered { "  ·  Delivered" } else if s.tick - line.sent > 40 { "  ·  Unconfirmed" } else { "  ·  Sending…" }
+                text(mut v, "${line.time}$status", 11.0, SUB, ui.FACE_REGULAR)
+            }
+        }
+    }
+}
+
+priv fn draw(_id: u64, s: State, mut v: ui.View<Msg>) {
+    v.row("root", ui.Box { h: .Fill, style: fill(mut v, PAPER, 0.0) }) { mut v =>
+        sidebar(s, mut v)
+        v.col("divider", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: fill(mut v, RULE, 0.0) }) { mut _v => () }
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+
+            if s.selected == 0 {
+                v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 12.0 }) { mut v =>
+                    symbol(mut v, "bubble.left.and.bubble.right.fill", 48.0, TEAL)
+                    text(mut v, "No one nearby yet", 23.0, INK, ui.FACE_BOLD)
+                    text(mut v, "Open Nearby on another device on this network.", 14.0, SUB, ui.FACE_REGULAR)
+                }
+            }
+            for p in s.peers { if s.selected == p.id { conversation(s, p, mut v) } }
+        }
+    }
+}
