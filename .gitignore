@@ -9,6 +9,7 @@
 /nearby
 
 /out/
+/dist/
 .DS_Store
 .idea/
 *.iml
